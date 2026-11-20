@@ -8,8 +8,23 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 
 pub async fn get(pool: &PgPool, id: &str) -> Result<Option<Value>, &'static str> {
     physical_asset::identifier(id)?;
-    sqlx::query_scalar("SELECT jsonb_build_object('asset',attributes,'revision',revision,'metadata_status',metadata_status,'legacy_source_table',legacy_source_table,'legacy_source_id',legacy_source_id,'created_by',created_by,'updated_by',updated_by,'created_at',created_at,'updated_at',updated_at) FROM physical_asset_records WHERE asset_id=$1")
-        .bind(id).fetch_optional(pool).await.map_err(|_| "physical asset read failed")
+    let mut result: Option<Value> = sqlx::query_scalar("SELECT jsonb_build_object('asset',attributes,'revision',revision,'metadata_status',metadata_status,'legacy_source_table',legacy_source_table,'legacy_source_id',legacy_source_id,'created_by',created_by,'updated_by',updated_by,'created_at',created_at,'updated_at',updated_at) FROM physical_asset_records WHERE asset_id=$1")
+        .bind(id).fetch_optional(pool).await.map_err(|_| "physical asset read failed")?;
+    if let Some(value) = &mut result {
+        default_cabinet_technology(value);
+    }
+    Ok(result)
+}
+
+/// Display old cabinet records conservatively without changing stored JSON.
+pub(crate) fn default_cabinet_technology(value: &mut Value) {
+    let asset = &mut value["asset"]["asset"];
+    if asset["kind"] == "CABINET"
+        && let Some(details) = asset["details"].as_object_mut()
+        && details.get("technology").is_none_or(Value::is_null)
+    {
+        details.insert("technology".into(), json!("DA_VERIFICARE"));
+    }
 }
 
 pub async fn list(
@@ -48,10 +63,42 @@ pub async fn validate_live(
             "physical asset already exists"
         });
     }
-    let duplicate:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM physical_asset_records WHERE asset_kind=$1 AND operational_code=$2 AND asset_id<>$3)")
-        .bind(asset.asset.kind()).bind(&asset.operational_code).bind(&asset.asset_id).fetch_one(&mut **transaction).await.map_err(|_| "asset code check failed")?;
+    let duplicate: bool = match &asset.asset {
+        AssetDetails::Cabinet {
+            central_area,
+            technology: Some(technology),
+            ..
+        } => {
+            sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM physical_asset_records WHERE asset_kind='CABINET' AND lower(btrim(operational_code))=lower(btrim($1)) AND lower(btrim(attributes->'asset'->'details'->>'central_area'))=lower(btrim($2)) AND COALESCE(CASE upper(btrim(attributes->'asset'->'details'->>'technology')) WHEN 'FIBRA' THEN 'FTTH' ELSE upper(btrim(attributes->'asset'->'details'->>'technology')) END, 'DA_VERIFICARE')=$3 AND asset_id<>$4)",
+            )
+            .bind(&asset.operational_code)
+            .bind(central_area)
+            .bind(technology.as_str())
+            .bind(&asset.asset_id)
+            .fetch_one(&mut **transaction)
+            .await
+            .map_err(|_| "cabinet identity check failed")?
+        }
+        AssetDetails::Cabinet { .. } => return Err("cabinet technology must be explicit"),
+        _ => {
+            sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM physical_asset_records WHERE asset_kind=$1 AND operational_code=$2 AND asset_id<>$3)",
+            )
+            .bind(asset.asset.kind())
+            .bind(&asset.operational_code)
+            .bind(&asset.asset_id)
+            .fetch_one(&mut **transaction)
+            .await
+            .map_err(|_| "asset code check failed")?
+        }
+    };
     if duplicate {
-        return Err("operational code already used for this asset type");
+        return Err(if matches!(&asset.asset, AssetDetails::Cabinet { .. }) {
+            "cabinet operational number already exists for this network and central"
+        } else {
+            "operational code already used for this asset type"
+        });
     }
     for (target_id, kinds) in asset.asset.references() {
         let reference_query = if read_only {

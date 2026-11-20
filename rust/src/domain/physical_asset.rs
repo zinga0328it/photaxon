@@ -32,10 +32,40 @@ pub enum SplitterLocation { Cro, Cno, Roe, Pte, #[serde(rename="MUFFOLA")] Closu
 #[serde(rename_all="SCREAMING_SNAKE_CASE")]
 pub enum CableType { Feeder, Secondary, Distribution, Drop, Riser }
 
+/// Technology is independent of the physical cabinet type (ARLO/CRO/etc.).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CabinetTechnology {
+    Rame,
+    Fttc,
+    #[serde(alias = "FIBRA")]
+    Ftth,
+    Ibrido,
+    #[default]
+    DaVerificare,
+}
+
+impl CabinetTechnology {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rame => "RAME",
+            Self::Fttc => "FTTC",
+            Self::Ftth => "FTTH",
+            Self::Ibrido => "IBRIDO",
+            Self::DaVerificare => "DA_VERIFICARE",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(tag="kind",content="details",rename_all="SCREAMING_SNAKE_CASE")]
 pub enum AssetDetails {
-    Cabinet { cabinet_type: String, central_area: String },
+    Cabinet {
+        cabinet_type: String,
+        central_area: String,
+        #[serde(default)]
+        technology: Option<CabinetTechnology>,
+    },
     Splitter { level: u8, ratio: u16, location_type: SplitterLocation, container_id: String, physical_position: String, attenuation_db: Option<f64> },
     Closure { model: String, placement: String, tray_count: u16 },
     Cable { cable_type: CableType, fiber_count: u16, origin_id: String, destination_id: String, length_m: f64, route: String },
@@ -56,6 +86,7 @@ pub enum AssetDetails {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 pub struct PhysicalAsset {
     pub asset_id: String,
+    /// For cabinets, this is the operational number and may repeat across networks.
     pub operational_code: String,
     pub state: AssetState,
     pub address: Address,
@@ -113,7 +144,17 @@ pub fn validate(asset: &PhysicalAsset) -> Result<(), &'static str> {
     }
     for (id,_) in asset.asset.references() { identifier(id)?; if id==asset.asset_id { return Err("asset cannot reference itself"); } }
     match &asset.asset {
-        AssetDetails::Cabinet{cabinet_type,central_area}=> { text(cabinet_type,128)?; text(central_area,256)?; },
+        AssetDetails::Cabinet {
+            cabinet_type,
+            central_area,
+            technology,
+        } => {
+            text(cabinet_type, 128)?;
+            text(central_area, 256)?;
+            if technology.is_none() {
+                return Err("cabinet technology must be explicit; use DA_VERIFICARE when unknown");
+            }
+        },
         AssetDetails::Splitter{level,ratio,attenuation_db,physical_position,..}=>{
             if !matches!(level,1|2)||*ratio==0||*ratio>128 {return Err("invalid splitter level/ratio");}
             if attenuation_db.is_some_and(|db| !db.is_finite()||db<0.0) {return Err("invalid splitter attenuation");}
@@ -152,11 +193,80 @@ mod tests {
     use super::*;
     #[test]
     fn operational_code_is_not_internal_identifier_and_gps_is_optional() {
-        let mut asset=PhysicalAsset {asset_id:"internal-1".into(),operational_code:"ARL UD 0234".into(),state:AssetState::Active,
-            address:Address{street_name:"Via Roma".into(),street_number:"27".into(),postal_code:"33100".into(),city:"Udine".into(),province:"UD".into(),address_note:None},
-            geolocation:None,asset:AssetDetails::Cabinet{cabinet_type:"ARLO".into(),central_area:"UDINE".into()},notes:None};
+        let mut asset = PhysicalAsset {
+            asset_id: "internal-1".into(),
+            operational_code: "ARL UD 0234".into(),
+            state: AssetState::Active,
+            address: Address {
+                street_name: "Via Roma".into(),
+                street_number: "27".into(),
+                postal_code: "33100".into(),
+                city: "Udine".into(),
+                province: "UD".into(),
+                address_note: None,
+            },
+            geolocation: None,
+            asset: AssetDetails::Cabinet {
+                cabinet_type: "ARLO".into(),
+                central_area: "UDINE".into(),
+                technology: Some(CabinetTechnology::DaVerificare),
+            },
+            notes: None,
+        };
         assert!(validate(&asset).is_ok());
-        asset.geolocation=Some(Geolocation{latitude:91.0,longitude:13.0,accuracy_m:1.0,geolocated_at:"2026-11-08T12:00:00Z".into(),source:"TECHNICIAN".into()});
+        asset.geolocation = Some(Geolocation {
+            latitude: 91.0,
+            longitude: 13.0,
+            accuracy_m: 1.0,
+            geolocated_at: "2026-11-08T12:00:00Z".into(),
+            source: "TECHNICIAN".into(),
+        });
         assert!(validate(&asset).is_err());
+    }
+
+    #[test]
+    fn cabinet_technology_is_explicit_and_old_inputs_cannot_overwrite_it() {
+        for (name, expected) in [
+            ("RAME", CabinetTechnology::Rame),
+            ("FTTC", CabinetTechnology::Fttc),
+            ("FTTH", CabinetTechnology::Ftth),
+            ("FIBRA", CabinetTechnology::Ftth),
+            ("IBRIDO", CabinetTechnology::Ibrido),
+            ("DA_VERIFICARE", CabinetTechnology::DaVerificare),
+        ] {
+            let parsed: CabinetTechnology =
+                serde_json::from_value(serde_json::json!(name)).unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(serde_json::to_value(parsed).unwrap(), expected.as_str());
+        }
+        assert!(
+            serde_json::from_value::<CabinetTechnology>(serde_json::json!("SCONOSCIUTO")).is_err()
+        );
+        let legacy = serde_json::json!({"kind":"CABINET","details":{"cabinet_type":"ARLO","central_area":"TEST"}});
+        let asset: AssetDetails = serde_json::from_value(legacy).unwrap();
+        assert!(matches!(
+            asset,
+            AssetDetails::Cabinet {
+                technology: None,
+                ..
+            }
+        ));
+        let incomplete = PhysicalAsset {
+            asset_id: "CAB-1".into(),
+            operational_code: "TEST-1".into(),
+            state: AssetState::Planned,
+            address: Address {
+                street_name: "Via Uno".into(),
+                street_number: "1".into(),
+                postal_code: "00000".into(),
+                city: "Test".into(),
+                province: "TT".into(),
+                address_note: None,
+            },
+            geolocation: None,
+            asset,
+            notes: None,
+        };
+        assert!(validate(&incomplete).is_err());
     }
 }

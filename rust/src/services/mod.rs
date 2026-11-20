@@ -11,6 +11,7 @@ pub mod media_store;
 pub mod one_provider;
 pub mod ont_acceptance_service;
 pub mod physical_asset_service;
+pub mod physical_cabinet_service;
 pub mod pte_service;
 pub mod resource_assignment_service;
 pub mod roe_service;

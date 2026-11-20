@@ -818,6 +818,33 @@ mod tests {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
+
+    async fn list_matching_cabinets(
+        transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        central_area: &str,
+        technology: Option<crate::domain::physical_asset::CabinetTechnology>,
+    ) -> Result<Vec<serde_json::Value>, &'static str> {
+        let mut after: Option<String> = None;
+        let mut items = Vec::new();
+        loop {
+            let filters = crate::services::physical_cabinet_service::CabinetFilters {
+                cabinet_number: Some("10".into()),
+                technology,
+                central_area: Some(central_area.into()),
+                after: after.clone(),
+                ..Default::default()
+            };
+            let page =
+                crate::services::physical_cabinet_service::list_transaction(transaction, &filters)
+                    .await?;
+            items.extend(page.items);
+            let Some(next_after) = page.next_after else {
+                return Ok(items);
+            };
+            after = Some(next_after);
+        }
+    }
+
     #[tokio::test]
     #[ignore = "requires user-authorized AAA rollback test and verified encrypted backup"]
     async fn aaa_services_create_update_rollback() -> Result<(), Box<dyn std::error::Error>> {
@@ -896,6 +923,38 @@ mod tests {
         ))
         .execute(&mut *transaction)
         .await?;
+        let cabinet_identity_index_existed: bool = sqlx::query_scalar(
+            "SELECT to_regclass('public.physical_cabinet_network_identity_unique') IS NOT NULL",
+        )
+        .fetch_one(&mut *transaction)
+        .await?;
+        let cabinet_identity_migration_existed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version='017_cabinet_network_identity.sql')",
+        )
+        .fetch_one(&mut *transaction)
+        .await?;
+        let old_cabinet_unique_constraint_existed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='public.physical_asset_records'::regclass AND conname='physical_asset_records_asset_kind_operational_code_key')",
+        )
+        .fetch_one(&mut *transaction)
+        .await?;
+        sqlx::raw_sql(include_str!(
+            "../../../db/migrations/017_cabinet_network_identity.sql"
+        ))
+        .execute(&mut *transaction)
+        .await?;
+        let identity_index_in_transaction: bool = sqlx::query_scalar(
+            "SELECT to_regclass('public.physical_cabinet_network_identity_unique') IS NOT NULL",
+        )
+        .fetch_one(&mut *transaction)
+        .await?;
+        let old_cabinet_constraint_in_transaction: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='public.physical_asset_records'::regclass AND conname='physical_asset_records_asset_kind_operational_code_key')",
+        )
+        .fetch_one(&mut *transaction)
+        .await?;
+        assert!(identity_index_in_transaction);
+        assert!(!old_cabinet_constraint_in_transaction);
         sqlx::query("INSERT INTO technicians(technician_id,status) VALUES ($1,'ACTIVE')")
             .bind(&technician)
             .execute(&mut *transaction)
@@ -1066,10 +1125,12 @@ mod tests {
                 .await?;
         assert_eq!(versions, 2);
         use crate::domain::physical_asset::{
-            Address, AssetDetails, AssetState, CableType, PhysicalAsset,
+            Address, AssetDetails, AssetState, CabinetTechnology, CableType, PhysicalAsset,
         };
         use crate::services::physical_asset_service::save_transaction;
         let physical_cab = format!("PHYSICAL-CAB-{suffix}");
+        let physical_rame_cab = format!("PHYSICAL-CAB-RAME-{suffix}");
+        let physical_ftth_cab = format!("PHYSICAL-CAB-FTTH-{suffix}");
         let physical_closure = format!("PHYSICAL-CLOSURE-{suffix}");
         let physical_cable = format!("PHYSICAL-CABLE-{suffix}");
         let physical_tube = format!("PHYSICAL-TUBE-{suffix}");
@@ -1175,6 +1236,7 @@ mod tests {
             asset: AssetDetails::Cabinet {
                 cabinet_type: "ARLO".into(),
                 central_area: "TEST".into(),
+                technology: Some(crate::domain::physical_asset::CabinetTechnology::DaVerificare),
             },
             notes: None,
         };
@@ -1186,6 +1248,89 @@ mod tests {
             None,
         )
         .await?;
+        let network_central = format!("CENTRALE TEST {suffix}");
+        let rame_cabinet = PhysicalAsset {
+            asset_id: physical_rame_cab.clone(),
+            operational_code: "10".into(),
+            state: AssetState::Active,
+            address: Address {
+                street_name: "VIA TEST RAME".into(),
+                street_number: "1".into(),
+                postal_code: "00000".into(),
+                city: "TEST".into(),
+                province: "TT".into(),
+                address_note: None,
+            },
+            geolocation: None,
+            asset: AssetDetails::Cabinet {
+                cabinet_type: "ARLO".into(),
+                central_area: network_central.clone(),
+                technology: Some(CabinetTechnology::Rame),
+            },
+            notes: None,
+        };
+        let (transaction, _) = save_transaction(
+            transaction,
+            &actor,
+            &format!("{operation}-PHYCAB-RAME"),
+            &rame_cabinet,
+            None,
+        )
+        .await?;
+        let ftth_cabinet = PhysicalAsset {
+            asset_id: physical_ftth_cab.clone(),
+            operational_code: "10".into(),
+            state: AssetState::Active,
+            address: Address {
+                street_name: "VIA TEST FIBRA".into(),
+                street_number: "2".into(),
+                postal_code: "00000".into(),
+                city: "TEST".into(),
+                province: "TT".into(),
+                address_note: None,
+            },
+            geolocation: None,
+            asset: AssetDetails::Cabinet {
+                cabinet_type: "ARLO".into(),
+                central_area: network_central.clone(),
+                technology: Some(CabinetTechnology::Ftth),
+            },
+            notes: None,
+        };
+        let (mut transaction, _) = save_transaction(
+            transaction,
+            &actor,
+            &format!("{operation}-PHYCAB-FTTH"),
+            &ftth_cabinet,
+            None,
+        )
+        .await?;
+        let all_cabinets = list_matching_cabinets(&mut transaction, &network_central, None).await?;
+        assert_eq!(all_cabinets.len(), 2);
+        let rame_cabinets = list_matching_cabinets(
+            &mut transaction,
+            &network_central,
+            Some(CabinetTechnology::Rame),
+        )
+        .await?;
+        assert_eq!(rame_cabinets.len(), 1);
+        assert_eq!(rame_cabinets[0]["asset_id"], physical_rame_cab);
+        assert_eq!(
+            rame_cabinets[0]["asset"]["address"]["street_name"],
+            "VIA TEST RAME"
+        );
+        let ftth_cabinets = list_matching_cabinets(
+            &mut transaction,
+            &network_central,
+            Some(CabinetTechnology::Ftth),
+        )
+        .await?;
+        assert_eq!(ftth_cabinets.len(), 1);
+        assert_eq!(ftth_cabinets[0]["asset_id"], physical_ftth_cab);
+        assert_eq!(
+            ftth_cabinets[0]["asset"]["address"]["street_name"],
+            "VIA TEST FIBRA"
+        );
         let mut closure_asset = PhysicalAsset {
             asset_id: physical_closure.clone(),
             operational_code: format!("MUFFOLA {suffix}"),
@@ -1405,7 +1550,7 @@ mod tests {
         .bind(&pattern)
         .fetch_one(&mut *transaction)
         .await?;
-        assert_eq!(audits, 25);
+        assert_eq!(audits, 27);
         transaction.rollback().await?;
         let remaining: i64 = sqlx::query_scalar("SELECT (SELECT count(*) FROM cabinets WHERE cabinet_id=$1)+(SELECT count(*) FROM ftth_lines WHERE line_id=$2)+(SELECT count(*) FROM splitters WHERE splitter_id=$3)+(SELECT count(*) FROM ports WHERE port_id=$4)+(SELECT count(*) FROM resource_states WHERE resource_id=$4)+(SELECT count(*) FROM roes WHERE roe_id=$5)+(SELECT count(*) FROM feeder_cables WHERE cable_id=$6)+(SELECT count(*) FROM feeder_cable_allocations WHERE roe_id=$5)+(SELECT count(*) FROM onts WHERE ont_id=$7)+(SELECT count(*) FROM modems WHERE modem_id IN ($8,$9))+(SELECT count(*) FROM ont_modem_links WHERE ont_id=$7)")
             .bind(&cabinet).bind(&line).bind(&splitter).bind(&port).bind(&roe).bind(&cable)
@@ -1482,9 +1627,11 @@ mod tests {
             .await?;
             assert_eq!(remaining, 0);
             let remaining: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM physical_asset_records WHERE asset_id IN ($1,$2,$3,$4,$5)",
+                "SELECT count(*) FROM physical_asset_records WHERE asset_id IN ($1,$2,$3,$4,$5,$6,$7)",
             )
             .bind(&physical_cab)
+            .bind(&physical_rame_cab)
+            .bind(&physical_ftth_cab)
             .bind(&physical_closure)
             .bind(&physical_cable)
             .bind(&physical_tube)
@@ -1492,6 +1639,27 @@ mod tests {
             .fetch_one(&pool)
             .await?;
             assert_eq!(remaining, 0);
+            let identity_index_after: bool = sqlx::query_scalar(
+                "SELECT to_regclass('public.physical_cabinet_network_identity_unique') IS NOT NULL",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(identity_index_after, cabinet_identity_index_existed);
+            let identity_migration_after: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version='017_cabinet_network_identity.sql')",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(identity_migration_after, cabinet_identity_migration_existed);
+            let old_cabinet_constraint_after: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='public.physical_asset_records'::regclass AND conname='physical_asset_records_asset_kind_operational_code_key')",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(
+                old_cabinet_constraint_after,
+                old_cabinet_unique_constraint_existed
+            );
             let remaining: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM physical_resource_assignments WHERE resource_id=$1",
             )

@@ -7,8 +7,13 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/health", get(health::api))
         .route("/api/health", get(health::dashboard_api))
         .route("/api/v1/cabinets", get(cabinets::list))
+        .route("/api/v1/physical-cabinets", get(cabinets::list_physical))
         .route("/api/v1/admin/database", get(health::admin_database))
         .route("/api/v1/internal/cabinets", get(cabinets::list_internal))
+        .route(
+            "/api/v1/internal/physical-cabinets",
+            get(cabinets::list_physical_internal),
+        )
         .route("/api/lab/openstack", get(lab::openstack))
         .route("/api/lab/cabinets", get(lab::cabinets))
         .route("/api/lab/roes", get(lab::roes))
@@ -110,7 +115,9 @@ mod tests {
         for path in [
             "/api/v1/admin/database",
             "/api/v1/internal/cabinets",
+            "/api/v1/internal/physical-cabinets",
             "/api/v1/cabinets",
+            "/api/v1/physical-cabinets",
         ] {
             let response = app
                 .clone()
@@ -125,6 +132,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn physical_cabinet_api_requires_auth_and_rejects_invalid_filters() {
+        let app = app();
+        let response = app
+            .clone()
+            .oneshot(request(Method::GET, "/api/v1/physical-cabinets", None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = app
+            .oneshot(request(
+                Method::GET,
+                "/api/v1/physical-cabinets?cabinet_number=%20",
+                Some(&"a".repeat(64)),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

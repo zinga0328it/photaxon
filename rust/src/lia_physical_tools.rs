@@ -44,6 +44,24 @@ pub struct LegacySyncArgs {
 #[tool_router(router=legacy_tools,vis="pub(crate)")]
 impl LiaMcp {
     #[tool(
+        description = "READ: list physical cabinets from AAA with optional operational cabinet number, technology, exact central area and literal address filters. The same number may exist in different networks; filter by technology to select the correct asset. Cursor pagination; unknown legacy technology is DA_VERIFICARE. Address and GPS belong to each cabinet."
+    )]
+    async fn list_physical_cabinets(
+        &self,
+        Parameters(args): Parameters<crate::services::physical_cabinet_service::CabinetFilters>,
+    ) -> Result<String, rmcp::ErrorData> {
+        args.validate()
+            .map_err(|reason| rmcp::ErrorData::invalid_params(reason, None))?;
+        let page = crate::services::physical_cabinet_service::list(&self.pool, &args)
+            .await
+            .map_err(|_| {
+                rmcp::ErrorData::internal_error("physical cabinet inventory unavailable", None)
+            })?;
+        serde_json::to_string(&page)
+            .map_err(|_| rmcp::ErrorData::internal_error("cabinet list encoding failed", None))
+    }
+
+    #[tool(
         description = "DRY-RUN: read actual legacy AAA asset metadata before import. Reports missing measured metadata explicitly; does not invent address/GPS or persist data."
     )]
     async fn dry_run_legacy_import(
