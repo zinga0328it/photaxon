@@ -31,3 +31,12 @@ the fingerprint-bound guest verification model.
 	RAGNO status does not claim that public-site changes were applied.
 - ZINGA remains a future independent broker/key-manager server; no broker or
 	event bus is implemented here.
+
+## Sessione del 22 dicembre 2026 — pausa e ripartenza
+
+Il pannello pubblico ha caricato i dati del laboratorio e le letture libvirt/OVN
+hanno confermato VM attive e configurazione presente. Il PASS dei guest resta
+storico secondo il modello fingerprint esistente. Nessun nuovo collaudo interno
+o attacco eseguito. Antifurto sonoro, controllo remoto e scenario fisico/informatico
+restano da progettare e verificare. Vedi [SECURITY-LAB-RESUME.md](SECURITY-LAB-RESUME.md).
+Il titolare chiede di sospendere il lavoro, senza automazioni o deploy.
